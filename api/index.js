@@ -1,5 +1,6 @@
 const express = require('express');
 const axios   = require('axios');
+const crypto  = require('crypto');
 const Redis   = require('ioredis');
 const app     = express();
 
@@ -7,120 +8,138 @@ const app     = express();
 // automáticamente al conectar la integración "Redis" a tu proyecto.
 const redis = new Redis(process.env.REDIS_URL);
 
-app.use(express.json());
+// Guardamos el body crudo para poder verificar la firma de Meta
+app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 const {
     WHATSAPP_TOKEN,
     VERIFY_TOKEN,
     PHONE_NUMBER_ID,
     PERSONAL_NUMBERS,
-    ADMIN_NUMBERS
+    ADMIN_NUMBERS,
+    APP_SECRET,                         // NUEVO: App Secret de tu app de Meta (verifica la firma)
+    GRAPH_API_VERSION   = 'v25.0',      // NUEVO: versión de Graph API sin tocar código
+    ALERT_TEMPLATE_NAME,                // NUEVO (opcional): plantilla de utilidad para alertas
+    ALERT_TEMPLATE_LANG = 'es_MX',
+    ALERTAS_PROGRESIVAS                 // NUEVO (opcional): "true" = alerta en cada paso
 } = process.env;
+
+const ALERTAS_CADA_PASO = ALERTAS_PROGRESIVAS === 'true';
 
 // Normaliza número: quita +, espacios y guiones para comparar de forma segura
 const normalizarNumero = n => (n ?? '').replace(/[\s+\-()]/g, '');
 
 // Parse comma-separated env vars into arrays of normalized numbers
+// (también aceptan BSUIDs si algún admin adopta username)
 const PERSONAL_LIST = (PERSONAL_NUMBERS ?? process.env.PERSONAL_PHONE_NUMBER ?? '')
     .split(',').map(n => normalizarNumero(n)).filter(Boolean);
 
 const ADMIN_LIST = (ADMIN_NUMBERS ?? process.env.ADMIN_NUMBER ?? '')
     .split(',').map(n => normalizarNumero(n)).filter(Boolean);
 
-if (PERSONAL_LIST.length === 0) console.warn('⚠️  PERSONAL_NUMBERS no está configurado en .env');
-if (ADMIN_LIST.length   === 0) console.warn('⚠️  ADMIN_NUMBERS no está configurado en .env');
+if (PERSONAL_LIST.length === 0) console.warn('⚠️  PERSONAL_NUMBERS no está configurado');
+if (ADMIN_LIST.length   === 0) console.warn('⚠️  ADMIN_NUMBERS no está configurado');
+if (!APP_SECRET)               console.warn('⚠️  APP_SECRET no está configurado — el webhook NO verifica firma');
+if (!ALERT_TEMPLATE_NAME)      console.warn('⚠️  ALERT_TEMPLATE_NAME no está configurado — alertas fuera de 24 h no llegarán');
 
 // Helpers de permisos
-const esAdmin    = from => ADMIN_LIST.includes(normalizarNumero(from));
-const esPersonal = from => PERSONAL_LIST.includes(normalizarNumero(from));
-
-// Broadcast a todos los números personales (alertas de leads)
-async function enviarATodos(texto) {
-    await Promise.all(PERSONAL_LIST.map(num => enviarTexto(num, texto)));
-}
-
-// Broadcast a todos los admins (mensajes reenviados de clientes, notificaciones de CRM)
-async function enviarATodosAdmins(texto) {
-    await Promise.all(ADMIN_LIST.map(num => enviarTexto(num, texto)));
-}
+const esAdmin    = id => ADMIN_LIST.includes(normalizarNumero(id));
+const esPersonal = id => PERSONAL_LIST.includes(normalizarNumero(id));
 
 // ═══════════════════════════════════════════════════════════════
-// PERSISTENCIA DE ESTADOS  (Redis — necesario porque Vercel es serverless
-// y no tiene disco persistente entre invocaciones/instancias)
+// IDENTIFICADORES  (teléfono o BSUID)
+// Desde 2026, si un usuario adopta username, Meta puede mandar su
+// BSUID en lugar del teléfono. Un teléfono son solo dígitos.
 // ═══════════════════════════════════════════════════════════════
-const ESTADOS_KEY = 'plugandgo:estados';
+const esTelefono   = id => /^\d+$/.test(id ?? '');
+const mostrar      = id => esTelefono(id) ? `+${id}` : id;
+const destinatario = id => esTelefono(id) ? { to: id } : { recipient: id };
 
-async function cargarEstados() {
+// ═══════════════════════════════════════════════════════════════
+// SEGURIDAD — verificación de firma X-Hub-Signature-256
+// ═══════════════════════════════════════════════════════════════
+function firmaValida(req) {
+    if (!APP_SECRET) return true; // modo compatibilidad: configura APP_SECRET cuanto antes
+    const firma = req.get('x-hub-signature-256') ?? '';
+    if (!firma.startsWith('sha256=') || !req.rawBody) return false;
+    const esperada = 'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(req.rawBody).digest('hex');
+    const a = Buffer.from(firma);
+    const b = Buffer.from(esperada);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Meta reintenta webhooks: evitamos procesar el mismo mensaje dos veces
+async function yaProcesado(msgId) {
+    if (!msgId) return false;
     try {
-        const data = await redis.get(ESTADOS_KEY);
-        return data ? JSON.parse(data) : {};
-    } catch (e) { console.error('Error cargando estados:', e.message); return {}; }
+        const r = await redis.set(`plugngo:msg:${msgId}`, '1', 'EX', 24 * 60 * 60, 'NX');
+        return r === null;
+    } catch (e) {
+        console.error('Error dedup:', e.message);
+        return false;
+    }
 }
-async function guardarEstados(estados) {
-    try { await redis.set(ESTADOS_KEY, JSON.stringify(estados)); }
-    catch (e) { console.error('Error guardando estados:', e.message); }
-}
-
-// Ya NO se carga una sola vez al arrancar — se recarga en cada request
-// (ver inicio de app.post('/webhook', ...)) porque cada invocación de
-// Vercel puede correr en una instancia distinta.
-let estadoUsuarios = {};
 
 // ═══════════════════════════════════════════════════════════════
-// TIMEOUTS
+// PERSISTENCIA DE ESTADOS  (Redis, una llave por usuario con TTL)
+// El TTL de Redis reemplaza los timeouts manuales y evita que dos
+// clientes escribiendo al mismo tiempo se pisen el estado.
 // ═══════════════════════════════════════════════════════════════
-const TIMEOUT_FLUJO_MS      = 30 * 60 * 1000;        // 30 min → vuelve al menú
-const TIMEOUT_ASESOR_MS     = 24 * 60 * 60 * 1000;   // 24 h   → libera modo asesor
-const TIMEOUT_LEAD_HECHO_MS = 14 * 24 * 60 * 60 * 1000; // 2 semanas → lead_hecho expira
+const PREFIJO = 'plugngo:estado:';
+const llave   = id => PREFIJO + id;
 
-async function obtenerEstado(from) {
-    const e = estadoUsuarios[from];
-    if (!e) return null;
-    const ahora = Date.now();
+const TTL_FLUJO_SEG      = 30 * 60;               // 30 min → vuelve al menú
+const TTL_ASESOR_SEG     = 24 * 60 * 60;          // 24 h   → libera modo asesor
+const TTL_LEAD_HECHO_SEG = 14 * 24 * 60 * 60;     // 2 semanas → lead_hecho expira
 
-    if (e.estado === 'lead_hecho') {
-        if (ahora - e.leadHechoAt > TIMEOUT_LEAD_HECHO_MS) {
-            console.log(`Lead hecho expirado para ${from}. Reseteando.`);
-            delete estadoUsuarios[from];
-            await guardarEstados(estadoUsuarios);
-            return null;
-        }
-        return e;
-    }
+const ttlDe = estado =>
+    estado === 'asesor'     ? TTL_ASESOR_SEG :
+    estado === 'lead_hecho' ? TTL_LEAD_HECHO_SEG :
+                              TTL_FLUJO_SEG;
 
-    const timeout = e.estado === 'asesor' ? TIMEOUT_ASESOR_MS : TIMEOUT_FLUJO_MS;
-    if (ahora - e.ultimaActividad > timeout) {
-        console.log(`Timeout (${e.estado}) para ${from}. Reseteando.`);
-        delete estadoUsuarios[from];
-        await guardarEstados(estadoUsuarios);
-        return null;
-    }
-    return e;
+async function obtenerEstado(id) {
+    try {
+        const data = await redis.get(llave(id));
+        return data ? JSON.parse(data) : null;
+    } catch (e) { console.error('Error cargando estado:', e.message); return null; }
 }
 
-async function setEstado(from, nuevoEstado, extras = {}) {
-    estadoUsuarios[from] = { estado: nuevoEstado, ultimaActividad: Date.now(), ...extras };
-    await guardarEstados(estadoUsuarios);
+async function guardarEstado(id, obj, { mantenerTTL = false } = {}) {
+    try {
+        const valor = JSON.stringify({ ...obj, ultimaActividad: Date.now() });
+        if (mantenerTTL) await redis.set(llave(id), valor, 'KEEPTTL');
+        else             await redis.set(llave(id), valor, 'EX', ttlDe(obj.estado));
+    } catch (e) { console.error('Error guardando estado:', e.message); }
 }
-async function setLeadHecho(from, flujo, datos) {
-    estadoUsuarios[from] = {
-        estado: 'lead_hecho',
-        flujo,
-        datos,
-        leadHechoAt: Date.now(),
-        ultimaActividad: Date.now()
-    };
-    await guardarEstados(estadoUsuarios);
+
+async function setEstado(id, nuevoEstado, extras = {}) {
+    await guardarEstado(id, { estado: nuevoEstado, ...extras });
 }
-async function resetEstado(from) {
-    delete estadoUsuarios[from];
-    await guardarEstados(estadoUsuarios);
+async function setLeadHecho(id, flujo, datos) {
+    await guardarEstado(id, { estado: 'lead_hecho', flujo, datos, leadHechoAt: Date.now() });
 }
-async function refrescarActividad(from) {
-    if (estadoUsuarios[from]) {
-        estadoUsuarios[from].ultimaActividad = Date.now();
-        await guardarEstados(estadoUsuarios);
-    }
+async function resetEstado(id) {
+    try { await redis.del(llave(id)); }
+    catch (e) { console.error('Error borrando estado:', e.message); }
+}
+async function refrescarActividad(id, entrada) {
+    // lead_hecho vence 14 días después de completarse, no se renueva con actividad
+    await guardarEstado(id, entrada, { mantenerTTL: entrada.estado === 'lead_hecho' });
+}
+
+async function listarEstados() {
+    const keys = [];
+    let cursor = '0';
+    do {
+        const [siguiente, encontradas] = await redis.scan(cursor, 'MATCH', PREFIJO + '*', 'COUNT', 100);
+        cursor = siguiente;
+        keys.push(...encontradas);
+    } while (cursor !== '0');
+    if (keys.length === 0) return [];
+    const valores = await redis.mget(keys);
+    return keys
+        .map((k, i) => [k.slice(PREFIJO.length), valores[i] ? JSON.parse(valores[i]) : null])
+        .filter(([, v]) => v);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -196,16 +215,70 @@ const PREGUNTAS_PANELES = [
 ];
 
 // ═══════════════════════════════════════════════════════════════
-// ALERTAS PROGRESIVAS  (van a TODOS los PERSONAL_NUMBERS)
+// ALERTAS A ADMINS / PERSONALES
+// Texto libre solo llega si el admin escribió al bot en las últimas
+// 24 h. Si Meta responde 131047 (ventana cerrada), se manda la
+// plantilla ALERT_TEMPLATE_NAME con el resumen en una sola línea.
+// ═══════════════════════════════════════════════════════════════
+const ERROR_VENTANA_CERRADA = 131047;
+
+async function enviarPlantillaAlerta(num, texto) {
+    // Los parámetros de plantilla no aceptan saltos de línea ni 4+ espacios seguidos
+    const plano = texto
+        .replace(/[*_`]/g, '')
+        .replace(/\s*\n+\s*/g, ' | ')
+        .replace(/ {4,}/g, ' ')
+        .slice(0, 900);
+    await hacerPeticionWA({
+        messaging_product: 'whatsapp',
+        ...destinatario(num),
+        type: 'template',
+        template: {
+            name: ALERT_TEMPLATE_NAME,
+            language: { code: ALERT_TEMPLATE_LANG },
+            components: [{ type: 'body', parameters: [{ type: 'text', text: plano }] }]
+        }
+    });
+}
+
+async function enviarAlerta(num, texto) {
+    try {
+        await enviarTexto(num, texto);
+    } catch (e) {
+        if (e.code === ERROR_VENTANA_CERRADA && ALERT_TEMPLATE_NAME) {
+            await enviarPlantillaAlerta(num, texto);
+        } else {
+            throw e;
+        }
+    }
+}
+
+async function difundir(lista, texto, etiqueta) {
+    const resultados = await Promise.allSettled(lista.map(num => enviarAlerta(num, texto)));
+    resultados.forEach((r, i) => {
+        if (r.status === 'rejected') {
+            console.error(`[ALERTA ${etiqueta}] No llegó a ${mostrar(lista[i])}: ${r.reason.message}`);
+        }
+    });
+}
+
+const enviarATodos       = texto => difundir(PERSONAL_LIST, texto, 'PERSONAL');
+const enviarATodosAdmins = texto => difundir(ADMIN_LIST, texto, 'ADMIN');
+
+// ═══════════════════════════════════════════════════════════════
+// ALERTAS DE LEADS  (por defecto solo al completar el lead;
+// ALERTAS_PROGRESIVAS=true para recibir una por paso)
 // ═══════════════════════════════════════════════════════════════
 
 async function alertarActualizacionCargador(from, datos, paso) {
+    if (!ALERTAS_CADA_PASO && paso !== 4) return;
+
     const emojis = ['', '🚗', '🔌', '📏', '📍'];
     const labels  = ['', 'Auto', 'Voltaje', 'Distancia tablero', 'Ubicación'];
     const valores = [datos.marca, datos.voltaje, datos.metros, datos.ubicacion];
 
     let msg = `${emojis[paso]} *Plug&Go — Lead Cargador* ⚡\n`;
-    msg    += `📱 Cliente: +${from}\n`;
+    msg    += `📱 Cliente: ${mostrar(from)}\n`;
     msg    += `📋 Paso ${paso}/4: *${labels[paso]}* → "${valores[paso - 1]}"\n\n`;
     msg    += `📊 *Resumen:*\n`;
     if (datos.marca)     msg += `  🚗 Auto: ${datos.marca}\n`;
@@ -220,12 +293,14 @@ async function alertarActualizacionCargador(from, datos, paso) {
 }
 
 async function alertarActualizacionPaneles(from, datos, paso) {
+    if (!ALERTAS_CADA_PASO && paso !== 3) return;
+
     const emojis = ['', '🏠', '💰', '📄'];
     const labels  = ['', 'Tipo propiedad', 'Pago bimestral', 'Recibo de luz'];
     const valores = [datos.tipo, datos.bimestral, 'Imagen recibida'];
 
     let msg = `${emojis[paso]} *Plug&Go — Lead Paneles* ☀️\n`;
-    msg    += `📱 Cliente: +${from}\n`;
+    msg    += `📱 Cliente: ${mostrar(from)}\n`;
     msg    += `📋 Paso ${paso}/3: *${labels[paso]}* → "${valores[paso - 1]}"\n\n`;
     msg    += `📊 *Resumen:*\n`;
     if (datos.tipo)      msg += `  🏠 Propiedad: ${datos.tipo}\n`;
@@ -247,18 +322,18 @@ const COMANDO_LISTAR  = '#listar';
 // `from` = el admin que mandó el comando; le respondemos a él directamente.
 async function manejarComandoAdmin(texto, from, res) {
     if (texto.startsWith(COMANDO_LIBERAR)) {
-        const num = texto.replace(COMANDO_LIBERAR, '').trim().replace('+', '');
-        if (num && estadoUsuarios[num]) {
+        const num = normalizarNumero(texto.replace(COMANDO_LIBERAR, ''));
+        if (num && await redis.exists(llave(num))) {
             await resetEstado(num);
-            await enviarTexto(from, `✅ Estado liberado para +${num}. El bot lo atenderá de nuevo.`);
+            await enviarTexto(from, `✅ Estado liberado para ${mostrar(num)}. El bot lo atenderá de nuevo.`);
         } else {
-            await enviarTexto(from, `⚠️ No encontré al cliente +${num} con estado activo.`);
+            await enviarTexto(from, `⚠️ No encontré al cliente ${mostrar(num)} con estado activo.`);
         }
         return res.sendStatus(200);
     }
     if (texto === COMANDO_LISTAR) {
-        const lista = Object.entries(estadoUsuarios)
-            .map(([k, v]) => `+${k} → ${v.estado}${v.flujo ? ` (${v.flujo})` : ''}`)
+        const lista = (await listarEstados())
+            .map(([k, v]) => `${mostrar(k)} → ${v.estado}${v.flujo ? ` (${v.flujo})` : ''}`)
             .join('\n');
         await enviarTexto(from,
             lista ? `📋 Clientes activos:\n${lista}` : '✅ No hay clientes con estado activo.'
@@ -277,7 +352,7 @@ const esKeywordMenu = txt => KEYWORDS_MENU.includes(txt.toLowerCase().trim());
 // ═══════════════════════════════════════════════════════════════
 // WEBHOOK GET
 // ═══════════════════════════════════════════════════════════════
-app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v4.1 activo (multi-admin).'));
+app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.0 activo (multi-admin).'));
 
 app.get('/webhook', (req, res) => {
     const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
@@ -289,23 +364,29 @@ app.get('/webhook', (req, res) => {
 // WEBHOOK POST
 // ═══════════════════════════════════════════════════════════════
 app.post('/webhook', async (req, res) => {
+    if (!firmaValida(req)) {
+        console.warn('[SEGURIDAD] Webhook rechazado: firma inválida');
+        return res.sendStatus(401);
+    }
+
     try {
         const body = req.body;
         if (!body.object) return res.sendStatus(404);
-        if (!body.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) return res.sendStatus(200);
 
-        const message = body.entry[0].changes[0].value.messages[0];
-        const from    = message.from;
+        const value   = body.entry?.[0]?.changes?.[0]?.value;
+        const message = value?.messages?.[0];
+        if (!message) return res.sendStatus(200);
 
-        // Recargar el estado desde Redis en cada request — en serverless
-        // no podemos confiar en que la memoria del proceso sobreviva
-        // entre invocaciones ni que sea la misma instancia.
-        estadoUsuarios = await cargarEstados();
+        if (await yaProcesado(message.id)) return res.sendStatus(200);
+
+        // Teléfono si Meta lo incluye; si el usuario usa username, su BSUID
+        const contacto = value.contacts?.[0];
+        const from     = contacto?.wa_id || message.from;
 
         // ══════════════════════════════════════════════════════════
         // MICRO-CRM — se ejecuta si el mensaje viene de CUALQUIER admin
         // ══════════════════════════════════════════════════════════
-        if (esAdmin(from)) {
+        if (esAdmin(from) || esAdmin(message.from) || esAdmin(contacto?.user_id)) {
 
             if (message.type === 'text') {
                 const textoAdmin = message.text.body.trim();
@@ -327,7 +408,7 @@ app.post('/webhook', async (req, res) => {
                         return res.sendStatus(200);
                     }
 
-                    const numeroDestino = textoAdmin.slice(1, saltoLinea).trim().replace(/[\s+\-()]/g, '');
+                    const numeroDestino = normalizarNumero(textoAdmin.slice(1, saltoLinea));
                     const mensajeRelay  = textoAdmin.slice(saltoLinea + 1).trim();
 
                     if (!numeroDestino || !mensajeRelay) {
@@ -336,82 +417,50 @@ app.post('/webhook', async (req, res) => {
                     }
 
                     try {
-                        await hacerPeticionWA({
-                            messaging_product: "whatsapp",
-                            to:   numeroDestino,
-                            type: "text",
-                            text: { body: mensajeRelay }
-                        });
-                        await enviarTexto(from, `✅ Mensaje enviado a +${numeroDestino}`);
-                        console.log(`[RELAY TEXTO] Admin (+${from}) → +${numeroDestino}`);
+                        await enviarTexto(numeroDestino, mensajeRelay);
+                        await enviarTexto(from, `✅ Mensaje enviado a ${mostrar(numeroDestino)}`);
+                        console.log(`[RELAY TEXTO] Admin (${mostrar(from)}) → ${mostrar(numeroDestino)}`);
                     } catch (e) {
-                        await enviarTexto(from, `❌ Error al enviar a +${numeroDestino}: ${e.message}`);
+                        await enviarTexto(from, mensajeErrorRelay(numeroDestino, e));
                     }
                     return res.sendStatus(200);
                 }
             }
 
-            // ── RELAY DE IMAGEN: caption debe comenzar con "#52..." ──
-            if (message.type === 'image') {
-                const mediaId = message.image?.id;
-                const caption = (message.image?.caption ?? '').trim();
+            // ── RELAY DE IMAGEN / DOCUMENTO: caption debe comenzar con "#52..." ──
+            if (message.type === 'image' || message.type === 'document') {
+                const tipo     = message.type;
+                const media    = message[tipo] ?? {};
+                const caption  = (media.caption ?? '').trim();
+                const filename = media.filename ?? 'documento';
 
                 if (caption.startsWith('#')) {
                     const primeraLinea  = caption.split(/\s|\n/)[0];
-                    const numeroDestino = primeraLinea.slice(1).replace(/[\s+\-()]/g, '');
+                    const numeroDestino = normalizarNumero(primeraLinea.slice(1));
                     const textoExtra    = caption.slice(primeraLinea.length).trim();
 
                     try {
                         await hacerPeticionWA({
                             messaging_product: "whatsapp",
-                            to:   numeroDestino,
-                            type: "image",
-                            image: {
-                                id: mediaId,
+                            ...destinatario(numeroDestino),
+                            type: tipo,
+                            [tipo]: {
+                                id: media.id,
+                                ...(tipo === 'document' && { filename }),
                                 ...(textoExtra && { caption: textoExtra })
                             }
                         });
-                        await enviarTexto(from, `✅ Imagen enviada a +${numeroDestino}`);
-                        console.log(`[RELAY IMAGEN] Admin (+${from}) → +${numeroDestino} | media_id: ${mediaId}`);
+                        const que = tipo === 'image' ? 'Imagen' : `Documento "${filename}"`;
+                        await enviarTexto(from, `✅ ${que} enviado a ${mostrar(numeroDestino)}`);
+                        console.log(`[RELAY ${tipo.toUpperCase()}] Admin (${mostrar(from)}) → ${mostrar(numeroDestino)} | media_id: ${media.id}`);
                     } catch (e) {
-                        await enviarTexto(from, `❌ Error enviando imagen a +${numeroDestino}: ${e.message}`);
+                        await enviarTexto(from, mensajeErrorRelay(numeroDestino, e));
                     }
-                } else {
+                } else if (tipo === 'image') {
                     await enviarTexto(from,
                         "📸 Para reenviar una imagen a un cliente, pon el número en el *caption* de la foto:\n\n" +
                         "_Ejemplo:_ `#52XXXXXXXXXX Aquí tu cotización`"
                     );
-                }
-                return res.sendStatus(200);
-            }
-
-            // ── RELAY DE DOCUMENTO/PDF: caption debe comenzar con "#52..." ──
-            if (message.type === 'document') {
-                const mediaId  = message.document?.id;
-                const caption  = (message.document?.caption ?? '').trim();
-                const filename = message.document?.filename ?? 'documento';
-
-                if (caption.startsWith('#')) {
-                    const primeraLinea  = caption.split(/\s|\n/)[0];
-                    const numeroDestino = primeraLinea.slice(1).replace(/[\s+\-()]/g, '');
-                    const textoExtra    = caption.slice(primeraLinea.length).trim();
-
-                    try {
-                        await hacerPeticionWA({
-                            messaging_product: "whatsapp",
-                            to:   numeroDestino,
-                            type: "document",
-                            document: {
-                                id:       mediaId,
-                                filename: filename,
-                                ...(textoExtra && { caption: textoExtra })
-                            }
-                        });
-                        await enviarTexto(from, `✅ Documento "${filename}" enviado a +${numeroDestino}`);
-                        console.log(`[RELAY DOC] Admin (+${from}) → +${numeroDestino} | media_id: ${mediaId}`);
-                    } catch (e) {
-                        await enviarTexto(from, `❌ Error enviando documento a +${numeroDestino}: ${e.message}`);
-                    }
                 } else {
                     await enviarTexto(from,
                         "📄 Para reenviar un PDF/documento a un cliente, pon el número en el *caption* del archivo:\n\n" +
@@ -434,19 +483,17 @@ app.post('/webhook', async (req, res) => {
 
         // ── Modo asesor: bot mudo + forward a TODOS los admins ──
         if (estadoActual === 'asesor') {
-            await refrescarActividad(from);
-            console.log(`[ASESOR] Forwardeando mensaje de ${from} a admins`);
+            await refrescarActividad(from, entrada);
+            console.log(`[ASESOR] Forwardeando mensaje de ${mostrar(from)} a admins`);
             await forwardMensajeCliente(from, message, 'asesor');
             return res.sendStatus(200);
         }
 
         // ── Lead hecho: avisar al cliente (solo 1 vez) + forward a TODOS los admins ──
         if (estadoActual === 'lead_hecho') {
-            await refrescarActividad(from);
             const yaAvisado = entrada?.yaAvisadoLeadHecho ?? false;
+            await guardarEstado(from, { ...entrada, yaAvisadoLeadHecho: true }, { mantenerTTL: true });
             if (!yaAvisado) {
-                estadoUsuarios[from].yaAvisadoLeadHecho = true;
-                await guardarEstados(estadoUsuarios);
                 await enviarTexto(from,
                     "Tu solicitud ya está en proceso 👍\n\n" +
                     "Un asesor de Plug&Go se pondrá en contacto contigo en breve por este mismo chat.\n\n" +
@@ -575,7 +622,7 @@ app.post('/webhook', async (req, res) => {
                     voltajeDetectado = '220V (dos fases)';
                 } else if (txt.includes('127') || txt.includes('110') || txt.includes('normal') || txt.includes('contacto')) {
                     voltajeDetectado = '127V (contactos normales)';
-                } else if (txt.includes('no') || txt.includes('segur') || txt.includes('sé') || txt.includes('se')) {
+                } else if (/segur|no s[eé]|nose|ni idea/.test(txt)) {
                     voltajeDetectado = 'No sabe / necesita revisión';
                 }
                 const nuevosDatos = { ...datos, voltaje: voltajeDetectado };
@@ -654,7 +701,7 @@ app.post('/webhook', async (req, res) => {
         // AUDIO, VIDEO, STICKER, DOCUMENTO, ETC.
         // ════════════════════════════════════════
         } else {
-            console.log(`[TIPO NO MANEJADO] ${message.type} de ${from}`);
+            console.log(`[TIPO NO MANEJADO] ${message.type} de ${mostrar(from)}`);
             await enviarTexto(from,
                 "Por el momento solo proceso texto e imágenes 😊\n\n" +
                 "Escribe *menú* para volver al inicio."
@@ -669,6 +716,14 @@ app.post('/webhook', async (req, res) => {
     }
 });
 
+function mensajeErrorRelay(destino, e) {
+    if (e.code === ERROR_VENTANA_CERRADA) {
+        return `❌ No se envió a ${mostrar(destino)}: pasaron más de 24 h desde su último mensaje. ` +
+               `Solo se le puede escribir con una plantilla aprobada.`;
+    }
+    return `❌ Error al enviar a ${mostrar(destino)}: ${e.message}`;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // FORWARD DE MENSAJES DE CLIENTES A TODOS LOS ADMINS
 // ═══════════════════════════════════════════════════════════════
@@ -676,43 +731,26 @@ async function forwardMensajeCliente(from, message, contexto) {
     const etiqueta = contexto === 'asesor' ? '🔵 *Conversación activa*' : '🟡 *Lead en proceso*';
 
     let preview = '';
-    let tieneMedia = false;
     let mediaPayload = null;
 
     if (message.type === 'text') {
         preview = `💬 _"${message.text.body}"_`;
 
     } else if (message.type === 'image') {
-        tieneMedia = true;
         preview = '🖼️ _[El cliente mandó una imagen]_';
-        mediaPayload = {
-            type: 'image',
-            id:   message.image?.id,
-            caption: message.image?.caption ?? ''
-        };
+        mediaPayload = { type: 'image', id: message.image?.id, caption: message.image?.caption ?? '' };
 
     } else if (message.type === 'document') {
-        tieneMedia = true;
         const fname = message.document?.filename ?? 'documento';
         preview = `📄 _[El cliente mandó un archivo: ${fname}]_`;
-        mediaPayload = {
-            type:     'document',
-            id:       message.document?.id,
-            filename: fname,
-            caption:  message.document?.caption ?? ''
-        };
+        mediaPayload = { type: 'document', id: message.document?.id, filename: fname, caption: message.document?.caption ?? '' };
 
     } else if (message.type === 'audio' || message.type === 'voice') {
         preview = '🎤 _[El cliente mandó un audio]_';
 
     } else if (message.type === 'video') {
-        tieneMedia = true;
         preview = '🎥 _[El cliente mandó un video]_';
-        mediaPayload = {
-            type: 'video',
-            id:   message.video?.id,
-            caption: message.video?.caption ?? ''
-        };
+        mediaPayload = { type: 'video', id: message.video?.id, caption: message.video?.caption ?? '' };
 
     } else if (message.type === 'sticker') {
         preview = '🃏 _[El cliente mandó un sticker]_';
@@ -723,7 +761,7 @@ async function forwardMensajeCliente(from, message, contexto) {
 
     const notif =
         `${etiqueta}\n` +
-        `📱 Cliente: +${from}\n\n` +
+        `📱 Cliente: ${mostrar(from)}\n\n` +
         `${preview}\n\n` +
         `─────────────────\n` +
         `↩️ *Para responderle con texto:*\n` +
@@ -732,25 +770,25 @@ async function forwardMensajeCliente(from, message, contexto) {
         `↩️ *Para imagen/PDF:* adjunta el archivo y pon en el caption:\n` +
         `\`#${from} texto opcional\``;
 
-    // Notifica a TODOS los admins, no solo a uno
     await enviarATodosAdmins(notif);
 
-    // Si el mensaje tiene media, se la reenviamos también a todos los admins
-    if (tieneMedia && mediaPayload) {
-        try {
-            await Promise.all(ADMIN_LIST.map(num => hacerPeticionWA({
-                messaging_product: "whatsapp",
-                to:   num,
-                type: mediaPayload.type,
-                [mediaPayload.type]: {
-                    id: mediaPayload.id,
-                    ...(mediaPayload.caption && { caption: mediaPayload.caption }),
-                    ...(mediaPayload.filename && { filename: mediaPayload.filename })
-                }
-            })));
-        } catch (e) {
-            console.error(`[FORWARD MEDIA] Error reenviando media a admins: ${e.message}`);
-        }
+    // La media solo llega si el admin tiene la ventana de 24 h abierta
+    if (mediaPayload) {
+        const resultados = await Promise.allSettled(ADMIN_LIST.map(num => hacerPeticionWA({
+            messaging_product: "whatsapp",
+            ...destinatario(num),
+            type: mediaPayload.type,
+            [mediaPayload.type]: {
+                id: mediaPayload.id,
+                ...(mediaPayload.caption  && { caption:  mediaPayload.caption }),
+                ...(mediaPayload.filename && { filename: mediaPayload.filename })
+            }
+        })));
+        resultados.forEach((r, i) => {
+            if (r.status === 'rejected') {
+                console.error(`[FORWARD MEDIA] No llegó a ${mostrar(ADMIN_LIST[i])}: ${r.reason.message}`);
+            }
+        });
     }
 }
 
@@ -761,7 +799,7 @@ async function forwardMensajeCliente(from, message, contexto) {
 async function enviarMenuPrincipal(to) {
     await hacerPeticionWA({
         messaging_product: "whatsapp",
-        to,
+        ...destinatario(to),
         type: "interactive",
         interactive: {
             type: "button",
@@ -784,7 +822,7 @@ async function enviarMenuPrincipal(to) {
 async function enviarBotonesVoltaje(to) {
     await hacerPeticionWA({
         messaging_product: "whatsapp",
-        to,
+        ...destinatario(to),
         type: "interactive",
         interactive: {
             type: "button",
@@ -796,8 +834,8 @@ async function enviarBotonesVoltaje(to) {
             footer: { text: "Escribe 'menú' para volver al inicio si lo necesitas." },
             action: {
                 buttons: [
-                    { type: "reply", reply: { id: "btn_220v",          title: "✅ Tengo 220V"        } },
-                    { type: "reply", reply: { id: "btn_127v",          title: "🔌 Solo 127V"         } },
+                    { type: "reply", reply: { id: "btn_220v",           title: "✅ Tengo 220V"        } },
+                    { type: "reply", reply: { id: "btn_127v",           title: "🔌 Solo 127V"         } },
                     { type: "reply", reply: { id: "btn_nosabe_voltaje", title: "❓ No estoy seguro/a" } }
                 ]
             }
@@ -808,17 +846,19 @@ async function enviarBotonesVoltaje(to) {
 async function enviarTexto(to, texto) {
     await hacerPeticionWA({
         messaging_product: "whatsapp",
-        to,
+        ...destinatario(to),
         type: "text",
         text: { body: texto }
     });
 }
 
+// Ahora SÍ lanza el error (con el código de Meta en e.code) para que
+// quien llama sepa que el mensaje no salió.
 async function hacerPeticionWA(data) {
     try {
         await axios({
             method: 'POST',
-            url: `https://graph.facebook.com/v17.0/${PHONE_NUMBER_ID}/messages`,
+            url: `https://graph.facebook.com/${GRAPH_API_VERSION}/${PHONE_NUMBER_ID}/messages`,
             headers: {
                 'Authorization': `Bearer ${WHATSAPP_TOKEN}`,
                 'Content-Type': 'application/json'
@@ -826,7 +866,11 @@ async function hacerPeticionWA(data) {
             data
         });
     } catch (error) {
-        console.error("Error API WhatsApp:", error.response?.data ?? error.message);
+        const metaErr = error.response?.data?.error;
+        console.error("Error API WhatsApp:", metaErr ?? error.message);
+        const err = new Error(metaErr?.message ?? error.message);
+        err.code = metaErr?.code;
+        throw err;
     }
 }
 

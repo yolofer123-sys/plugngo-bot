@@ -2,6 +2,8 @@ const express = require('express');
 const axios   = require('axios');
 const crypto  = require('crypto');
 const Redis   = require('ioredis');
+const { analizarConsumo, generarReporte, resumenCliente } = require('../lib/solar');
+const { leerReciboPDF } = require('../lib/recibo');
 const app     = express();
 
 // Cliente de Redis — usa la variable REDIS_URL que Vercel inyecta
@@ -115,8 +117,8 @@ async function guardarEstado(id, obj, { mantenerTTL = false } = {}) {
 async function setEstado(id, nuevoEstado, extras = {}) {
     await guardarEstado(id, { estado: nuevoEstado, ...extras });
 }
-async function setLeadHecho(id, flujo, datos) {
-    await guardarEstado(id, { estado: 'lead_hecho', flujo, datos, leadHechoAt: Date.now() });
+async function setLeadHecho(id, flujo, datos, extras = {}) {
+    await guardarEstado(id, { estado: 'lead_hecho', flujo, datos, leadHechoAt: Date.now(), ...extras });
 }
 async function resetEstado(id) {
     try { await redis.del(llave(id)); }
@@ -188,8 +190,8 @@ const PREGUNTAS_PANELES = [
         estado: 'p1_tipo',
         campo:  'tipo',
         texto:
-            "Vamos a armar tu cotización paso a paso.\n\n" +
-            "1️⃣ de 3 — *¿Para qué tipo de propiedad es el sistema solar?*\n\n" +
+            "Vamos a armar tu plan solar ☀️\n\n" +
+            "1️⃣ de 2 — *¿Para qué tipo de propiedad es?*\n\n" +
             "🏠 Casa habitación\n" +
             "🏢 Negocio / local comercial\n" +
             "🌾 Rancho o campo\n\n" +
@@ -198,19 +200,21 @@ const PREGUNTAS_PANELES = [
             "💡 Escribe *menú* en cualquier momento para regresar al inicio."
     },
     {
-        estado: 'p2_bimestral',
-        campo:  'bimestral',
-        texto:
-            "2️⃣ de 3 — *¿Cuánto pagas aproximadamente en tu recibo de luz bimestral?*\n\n" +
-            "_(Una estimación está bien, ej: \"como $2,000\" o \"entre 3 y 4 mil\".)_"
-    },
-    {
-        estado: 'p3_recibo',
+        estado: 'p2_recibo',
         campo:  null,
         texto:
-            "3️⃣ de 3 — ¡Ya casi! Para afinar la cotización necesitamos tu *recibo de luz*.\n\n" +
-            "📸 Mándanos una foto del recibo *por ambos lados*.\n\n" +
-            "_(Esto nos permite ver tu historial de consumo y darte el tamaño exacto del sistema.)_"
+            "2️⃣ de 2 — *Mándame tu último recibo de luz* 📄\n\n" +
+            "⚡ *Si me lo mandas en PDF, te doy tu plan solar al instante.* " +
+            "Lo descargas gratis en *app.cfe.mx* (\"Consulta tu recibo\") o en la app *CFE Contigo*.\n\n" +
+            "📸 ¿Lo tienes en papel? Mándame una foto y un asesor lo revisa.\n\n" +
+            "_¿No lo tienes a la mano? Escribe *no tengo*._"
+    },
+    {
+        estado: 'p3_bimestral',
+        campo:  'bimestral',
+        texto:
+            "Sin problema 👍 *¿Cuánto pagas aproximadamente de luz al bimestre?*\n\n" +
+            "_(Una estimación está bien, ej: \"como $2,000\" o \"entre 3 y 4 mil\".)_"
     }
 ];
 
@@ -292,25 +296,101 @@ async function alertarActualizacionCargador(from, datos, paso) {
     await enviarATodos(msg);
 }
 
-async function alertarActualizacionPaneles(from, datos, paso) {
-    if (!ALERTAS_CADA_PASO && paso !== 3) return;
+// ═══════════════════════════════════════════════════════════════
+// LEAD DE PANELES
+// ═══════════════════════════════════════════════════════════════
+async function alertarLeadPaneles(from, datos, completo = false) {
+    if (!completo && !ALERTAS_CADA_PASO) return;
 
-    const emojis = ['', '🏠', '💰', '📄'];
-    const labels  = ['', 'Tipo propiedad', 'Pago bimestral', 'Recibo de luz'];
-    const valores = [datos.tipo, datos.bimestral, 'Imagen recibida'];
-
-    let msg = `${emojis[paso]} *Plug&Go — Lead Paneles* ☀️\n`;
-    msg    += `📱 Cliente: ${mostrar(from)}\n`;
-    msg    += `📋 Paso ${paso}/3: *${labels[paso]}* → "${valores[paso - 1]}"\n\n`;
+    let msg = `${completo ? '✅' : '☀️'} *Plug&Go — Lead Paneles* ☀️\n`;
+    msg    += `📱 Cliente: ${mostrar(from)}\n\n`;
     msg    += `📊 *Resumen:*\n`;
-    if (datos.tipo)      msg += `  🏠 Propiedad: ${datos.tipo}\n`;
-    if (datos.bimestral) msg += `  💰 Bimestral: ${datos.bimestral}\n`;
-    if (datos.recibo)    msg += `  📄 Recibo: ✅ Imagen recibida\n`;
-    if (paso === 3) {
+    if (datos.tipo)              msg += `  🏠 Propiedad: ${datos.tipo}\n`;
+    if (datos.bimestral)         msg += `  💰 Bimestral: ${datos.bimestral}\n`;
+    if (datos.recibo)            msg += `  📄 Recibo: ${datos.recibo}\n`;
+    if (datos.consumoMensualKwh) msg += `  ⚡ Consumo: ${datos.consumoMensualKwh} kWh/mes\n`;
+    if (completo) {
+        if (datos.revisionManual) msg += `\n🔍 *REVISAR A MANO consumos y plan solar*\n`;
         msg += `\n✅ *LEAD COMPLETO* — Entra a Meta Business Suite.\n`;
         msg += `_Al terminar: *#liberar ${from}*_`;
     }
     await enviarATodos(msg);
+}
+
+// WhatsApp limita el texto a 4096 caracteres: partimos por líneas
+function partirTexto(texto, max = 3900) {
+    const partes = [];
+    let actual = '';
+    for (const linea of texto.split('\n')) {
+        if ((actual + linea + '\n').length > max) { partes.push(actual); actual = ''; }
+        actual += linea + '\n';
+    }
+    if (actual.trim()) partes.push(actual);
+    return partes;
+}
+
+async function cerrarLeadPaneles(from, datos, { reporte = null, media = null, extras = {} } = {}) {
+    await setLeadHecho(from, 'paneles', datos, extras);
+    await alertarLeadPaneles(from, datos, true);
+    if (reporte) {
+        for (const parte of partirTexto(reporte)) await enviarATodos(parte);
+    }
+    // Reenviar el recibo original a los números personales
+    if (media) {
+        await Promise.allSettled(PERSONAL_LIST.map(num => hacerPeticionWA({
+            messaging_product: 'whatsapp',
+            ...destinatario(num),
+            type: media.tipo,
+            [media.tipo]: { id: media.id, ...(media.tipo === 'document' && { filename: `recibo_${from}.pdf` }) }
+        })));
+    }
+}
+
+const RE_NO_TENGO = /no\s*(lo\s*)?(tengo|traigo|encuentro|hallo)|no\s*s[eé]\s*d[oó]nde/i;
+
+// PDF → lectura por reglas → plan al instante (o revisión manual si no se pudo)
+async function manejarPDFRecibo(from, datos, mediaId) {
+    let r;
+    try { r = await leerReciboPDF(mediaId); }
+    catch (e) { r = { ok: false, errores: [e.message], historial: [] }; }
+
+    const consumo = r.ok ? analizarConsumo(r.historial) : null;
+    const media   = { tipo: 'document', id: mediaId };
+
+    if (consumo) {
+        const datosFinal = {
+            ...datos,
+            recibo: `PDF leído ✅ (${r.historial.length} periodos)`,
+            consumoMensualKwh: consumo.mensualRealKwh,
+            revisionManual: false
+        };
+        await enviarTexto(from, resumenCliente(consumo));
+        let reporte = generarReporte(r, consumo);
+        if (r.errores.length) reporte += `\n📝 Avisos de lectura: ${r.errores.join('; ')}`;
+        await cerrarLeadPaneles(from, datosFinal, { reporte, media });
+    } else {
+        console.warn(`[RECIBO] PDF no legible de ${mostrar(from)}: ${r.errores.join('; ')}`);
+        const datosFinal = {
+            ...datos,
+            recibo: `PDF no legible (${r.errores.join('; ') || 'sin datos'})`,
+            revisionManual: true
+        };
+        await enviarTexto(from,
+            "📄✅ ¡Recibido! Un asesor revisará tu recibo y te mandará tu plan solar y cotización *en breve* por este chat ☀️"
+        );
+        await cerrarLeadPaneles(from, datosFinal, { media });
+    }
+}
+
+// Foto → lead directo a revisión manual (sin pedir nada más)
+async function manejarFotoRecibo(from, datos, tipo, mediaId) {
+    const datosFinal = { ...datos, recibo: 'Foto 📸 (revisar a mano)', revisionManual: true };
+    await enviarTexto(from,
+        "📸✅ ¡Recibido! Un asesor revisará tu recibo y te mandará tu plan solar y cotización *en breve* por este chat ☀️\n\n" +
+        "_Si tienes la parte de atrás del recibo (la del consumo histórico), mándala también 🙏_"
+    );
+    // yaAvisadoLeadHecho: la foto del reverso se reenvía a los admins sin repetir el aviso
+    await cerrarLeadPaneles(from, datosFinal, { media: { tipo, id: mediaId }, extras: { yaAvisadoLeadHecho: true } });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -491,6 +571,13 @@ app.post('/webhook', async (req, res) => {
 
         // ── Lead hecho: avisar al cliente (solo 1 vez) + forward a TODOS los admins ──
         if (estadoActual === 'lead_hecho') {
+            // Lead de paneles pendiente de revisión que después manda su PDF → plan al instante
+            if (entrada.flujo === 'paneles' && entrada.datos?.revisionManual &&
+                message.type === 'document' && message.document?.mime_type === 'application/pdf') {
+                await manejarPDFRecibo(from, entrada.datos, message.document.id);
+                return res.sendStatus(200);
+            }
+
             const yaAvisado = entrada?.yaAvisadoLeadHecho ?? false;
             await guardarEstado(from, { ...entrada, yaAvisadoLeadHecho: true }, { mantenerTTL: true });
             if (!yaAvisado) {
@@ -571,15 +658,9 @@ app.post('/webhook', async (req, res) => {
                     PREGUNTAS_CARGADOR[2].texto
                 );
 
-            } else if (estadoActual === 'p3_recibo') {
-                const datosFinal = { ...datos, recibo: true };
-                await setLeadHecho(from, 'paneles', datosFinal);
-                await enviarTexto(from,
-                    "📄✅ ¡Recibo recibido!\n\n" +
-                    "Ya tenemos todo lo que necesitamos. Un asesor revisará tu información y te enviará la cotización *en breve* por este mismo chat.\n\n" +
-                    "_¡Gracias por tu tiempo! ☀️_"
-                );
-                await alertarActualizacionPaneles(from, datosFinal, 3);
+            } else if (estadoActual === 'p2_recibo') {
+                await manejarFotoRecibo(from, datos, 'image', message.image.id);
+
 
             } else if (estadoActual && estadoActual.startsWith('p')) {
                 const pasoActual = PREGUNTAS_PANELES.find(p => p.estado === estadoActual);
@@ -676,26 +757,52 @@ app.post('/webhook', async (req, res) => {
 
             } else if (estadoActual === 'p1_tipo') {
                 const nuevosDatos = { ...datos, tipo: textoCliente };
-                await setEstado(from, 'p2_bimestral', { datos: nuevosDatos, flujo: 'paneles' });
-                await alertarActualizacionPaneles(from, nuevosDatos, 1);
+                await setEstado(from, 'p2_recibo', { datos: nuevosDatos, flujo: 'paneles' });
+                await alertarLeadPaneles(from, nuevosDatos);
                 await enviarTexto(from, PREGUNTAS_PANELES[1].texto);
 
-            } else if (estadoActual === 'p2_bimestral') {
-                const nuevosDatos = { ...datos, bimestral: textoCliente };
-                await setEstado(from, 'p3_recibo', { datos: nuevosDatos, flujo: 'paneles' });
-                await alertarActualizacionPaneles(from, nuevosDatos, 2);
-                await enviarTexto(from, PREGUNTAS_PANELES[2].texto);
+            } else if (estadoActual === 'p2_recibo') {
+                if (RE_NO_TENGO.test(textoCliente)) {
+                    await setEstado(from, 'p3_bimestral', { datos, flujo: 'paneles' });
+                    await enviarTexto(from, PREGUNTAS_PANELES[2].texto);
+                } else {
+                    await enviarTexto(from,
+                        "Para armar tu plan necesito tu *recibo de luz* 📄 (PDF o foto).\n\n" +
+                        "_Si no lo tienes a la mano, escribe *no tengo*._"
+                    );
+                }
 
-            } else if (estadoActual === 'p3_recibo') {
+            } else if (estadoActual === 'p3_bimestral') {
+                const datosFinal = {
+                    ...datos,
+                    bimestral: textoCliente,
+                    recibo: 'No lo tenía a la mano',
+                    revisionManual: true
+                };
                 await enviarTexto(from,
-                    "Para continuar necesito la *foto de tu recibo de luz* 📸\n\n" +
-                    "Adjunta una imagen (ambos lados del recibo).\n\n" +
-                    "💡 Escribe *menú* para volver al inicio."
+                    "¡Gracias! 🙌 Un asesor te contactará *en breve* por este chat con tu plan y cotización.\n\n" +
+                    "_Si después encuentras tu recibo, mándalo aquí en PDF y te doy tu plan al instante ⚡_"
                 );
+                await cerrarLeadPaneles(from, datosFinal);
+
 
             } else {
                 await enviarMenuPrincipal(from);
             }
+
+        // ════════════════════════════════════════
+        // DOCUMENTO (PDF o imagen del recibo)
+        // ════════════════════════════════════════
+        } else if (message.type === 'document' && estadoActual === 'p2_recibo') {
+            const mime = message.document?.mime_type ?? '';
+            if (mime === 'application/pdf') {
+                await manejarPDFRecibo(from, datos, message.document.id);
+            } else if (mime.startsWith('image/')) {
+                await manejarFotoRecibo(from, datos, 'document', message.document.id);
+            } else {
+                await enviarTexto(from, "Ese archivo no lo puedo leer 😅 Mándame el recibo en *PDF* o como *foto*.");
+            }
+
 
         // ════════════════════════════════════════
         // AUDIO, VIDEO, STICKER, DOCUMENTO, ETC.

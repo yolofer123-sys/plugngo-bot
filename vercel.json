@@ -8,7 +8,7 @@
   ],
   "functions": {
     "api/index.js": {
-      "includeFiles": "node_modules/pdf-parse/lib/pdf.js/v1.10.100/build/**"
+      "includeFiles": "{assets,node_modules/pdf-parse/lib/pdf.js/v1.10.100/build,node_modules/@foliojs-fork/pdfkit/js/data}/**"
     }
   }
 }

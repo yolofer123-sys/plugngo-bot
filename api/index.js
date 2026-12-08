@@ -157,7 +157,7 @@ const PREGUNTAS_CARGADOR = [
             "1️⃣ de 4 — *¿Qué marca y modelo de auto eléctrico tienes?*\n" +
             "_(Ej: BYD Dolphin, Tesla Model 3, Geely Geometry C…)_\n\n" +
             "─────────────────\n" +
-            "💡 Escribe *menú* en cualquier momento para regresar al inicio."
+            "💡 Escribe *reiniciar* en cualquier momento para empezar de nuevo."
     },
     {
         estado: 'c2_voltaje',
@@ -197,7 +197,7 @@ const PREGUNTAS_PANELES = [
             "🌾 Rancho o campo\n\n" +
             "_(Escribe la opción que aplique.)_\n\n" +
             "─────────────────\n" +
-            "💡 Escribe *menú* en cualquier momento para regresar al inicio."
+            "💡 Escribe *reiniciar* en cualquier momento para empezar de nuevo."
     },
     {
         estado: 'p2_recibo',
@@ -289,6 +289,7 @@ async function alertarActualizacionCargador(from, datos, paso) {
     if (datos.voltaje)   msg += `  🔌 Voltaje: ${datos.voltaje}\n`;
     if (datos.metros)    msg += `  📏 Metros: ${datos.metros}\n`;
     if (datos.ubicacion) msg += `  📍 Ubicación: ${datos.ubicacion}\n`;
+    msg += lineaReferido(datos);
     if (paso === 4) {
         msg += `\n✅ *LEAD COMPLETO* — Entra a Meta Business Suite.\n`;
         msg += `_Al terminar: *#liberar ${from}*_`;
@@ -309,6 +310,7 @@ async function alertarLeadPaneles(from, datos, completo = false) {
     if (datos.bimestral)         msg += `  💰 Bimestral: ${datos.bimestral}\n`;
     if (datos.recibo)            msg += `  📄 Recibo: ${datos.recibo}\n`;
     if (datos.consumoMensualKwh) msg += `  ⚡ Consumo: ${datos.consumoMensualKwh} kWh/mes\n`;
+    msg += lineaReferido(datos);
     if (completo) {
         if (datos.revisionManual) msg += `\n🔍 *REVISAR A MANO consumos y plan solar*\n`;
         msg += `\n✅ *LEAD COMPLETO* — Entra a Meta Business Suite.\n`;
@@ -426,13 +428,69 @@ async function manejarComandoAdmin(texto, from, res) {
 // ═══════════════════════════════════════════════════════════════
 // KEYWORDS MENÚ
 // ═══════════════════════════════════════════════════════════════
-const KEYWORDS_MENU = ['menu','menú','inicio','hola','hi','hello','start','empezar','volver','regresar','0'];
-const esKeywordMenu = txt => KEYWORDS_MENU.includes(txt.toLowerCase().trim());
+// Normaliza: minúsculas, sin acentos ni signos (¡!¿?.,)
+const normalizarTexto = t => (t ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[¡!¿?.,]/g, '').replace(/\s+/g, ' ').trim();
+
+const KEYWORDS_MENU = ['menu','inicio','hola','hi','hello','start','empezar','volver','regresar','0'];
+const esKeywordMenu = txt => KEYWORDS_MENU.includes(normalizarTexto(txt));
+
+// Reinicio: funciona en CUALQUIER momento, incluso con lead hecho o en modo asesor
+const KEYWORDS_REINICIO = [
+    'reiniciar','reinicia','reinicio','reset','empezar de nuevo','comenzar de nuevo',
+    'volver a empezar','volver a cotizar','cotizar de nuevo','nueva cotizacion','otra cotizacion',
+    'reiniciar cotizacion','reiniciar cuestionario'
+];
+const esKeywordReinicio = txt => KEYWORDS_REINICIO.includes(normalizarTexto(txt));
+
+const RE_SI = /^(si|sip|simon|claro|asi es|correcto|yes|s)$/;
+const RE_NO = /^(no|nop|nel|ninguno|ninguna|n)$/;
+const RE_SIN_CODIGO = /no\s*(lo\s*)?(tengo|se|me\s*acuerdo|recuerdo)|omitir|saltar|ninguno/;
+
+// ═══════════════════════════════════════════════════════════════
+// REFERIDOS — se pregunta antes de cada cuestionario.
+// El código NO se valida: se guarda tal cual para revisarlo a mano.
+// ═══════════════════════════════════════════════════════════════
+const DESCUENTO_REFERIDO = 500;
+
+function lineaReferido(datos) {
+    if (datos.codigoReferido) return `  🎁 Referido: *${datos.codigoReferido}* (−$${DESCUENTO_REFERIDO} sobre subtotal)\n`;
+    if (datos.referido === 'Sí, sin código') return `  🎁 Referido: dijo que sí, pero sin código\n`;
+    if (datos.referido === 'No') return `  🎁 Referido: No\n`;
+    return '';
+}
+
+const primeraPregunta = flujo => flujo === 'paneles' ? PREGUNTAS_PANELES[0] : PREGUNTAS_CARGADOR[0];
+
+// Paso 0: ¿vienes de agencia / recomendación?
+async function iniciarFlujo(from, flujo, extras = {}) {
+    await setEstado(from, 'r1_referido', { datos: {}, flujo, ...extras });
+    await enviarPreguntaReferido(from);
+}
+
+// Arranca el cuestionario real (después de la pregunta de referido)
+async function comenzarCuestionario(from, flujo, datos) {
+    const paso = primeraPregunta(flujo);
+    await setEstado(from, paso.estado, { datos, flujo });
+    await enviarPregunta(from, paso.texto);
+}
+
+async function reiniciarCliente(from, estadoPrevio) {
+    await resetEstado(from);
+    if (estadoPrevio === 'asesor' || estadoPrevio === 'lead_hecho') {
+        await enviarATodosAdmins(
+            `🔄 *Cliente reinició el bot*\n📱 ${mostrar(from)}\n` +
+            `_Estaba en: ${estadoPrevio}. El bot lo vuelve a atender._`
+        );
+    }
+    await enviarTexto(from, "🔄 Listo, empezamos de nuevo.");
+    await enviarMenuPrincipal(from);
+}
 
 // ═══════════════════════════════════════════════════════════════
 // WEBHOOK GET
 // ═══════════════════════════════════════════════════════════════
-app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.0 activo (multi-admin).'));
+app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.1 activo (multi-admin, referidos).'));
 
 app.get('/webhook', (req, res) => {
     const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
@@ -561,6 +619,15 @@ app.post('/webhook', async (req, res) => {
         const estadoActual = entrada?.estado ?? null;
         const datos        = entrada?.datos  ?? {};
 
+        // ── REINICIO: palabra clave o botón 🔄, en cualquier estado ──
+        const pidioReinicio =
+            (message.type === 'text' && esKeywordReinicio(message.text.body)) ||
+            (message.type === 'interactive' && message.interactive?.button_reply?.id === 'btn_reiniciar');
+        if (pidioReinicio) {
+            await reiniciarCliente(from, estadoActual);
+            return res.sendStatus(200);
+        }
+
         // ── Modo asesor: bot mudo + forward a TODOS los admins ──
         if (estadoActual === 'asesor') {
             await refrescarActividad(from, entrada);
@@ -584,7 +651,8 @@ app.post('/webhook', async (req, res) => {
                 await enviarTexto(from,
                     "Tu solicitud ya está en proceso 👍\n\n" +
                     "Un asesor de Plug&Go se pondrá en contacto contigo en breve por este mismo chat.\n\n" +
-                    "_Si tienes alguna duda urgente, responde aquí y te atendemos._"
+                    "_Si tienes alguna duda urgente, responde aquí y te atendemos._\n\n" +
+                    "🔄 ¿Quieres hacer otra cotización? Escribe *reiniciar*."
                 );
             }
             await forwardMensajeCliente(from, message, 'lead_hecho');
@@ -601,12 +669,17 @@ app.post('/webhook', async (req, res) => {
                 const botonID = interactiveData.button_reply.id;
 
                 if (botonID === 'btn_paneles') {
-                    await setEstado(from, 'p1_tipo', { datos: {}, flujo: 'paneles' });
-                    await enviarTexto(from, PREGUNTAS_PANELES[0].texto);
+                    await iniciarFlujo(from, 'paneles');
 
                 } else if (botonID === 'btn_cargador') {
-                    await setEstado(from, 'c1_marca', { datos: {}, flujo: 'cargador' });
-                    await enviarTexto(from, PREGUNTAS_CARGADOR[0].texto);
+                    await iniciarFlujo(from, 'cargador');
+
+                } else if (botonID === 'btn_ref_si' && estadoActual === 'r1_referido') {
+                    await setEstado(from, 'r2_codigo', { datos: { ...datos, referido: 'Sí' }, flujo: entrada.flujo });
+                    await enviarPregunta(from, TEXTO_PEDIR_CODIGO);
+
+                } else if (botonID === 'btn_ref_no' && estadoActual === 'r1_referido') {
+                    await comenzarCuestionario(from, entrada.flujo, { ...datos, referido: 'No' });
 
                 } else if (['btn_220v', 'btn_127v', 'btn_nosabe_voltaje'].includes(botonID)) {
                     const voltajeMap = {
@@ -627,7 +700,7 @@ app.post('/webhook', async (req, res) => {
                         const nuevosDatos = { ...datos, voltaje: voltajeMap[botonID] };
                         await setEstado(from, 'c3_metros', { datos: nuevosDatos, flujo: 'cargador' });
                         await alertarActualizacionCargador(from, nuevosDatos, 2);
-                        await enviarTexto(from, PREGUNTAS_CARGADOR[2].texto);
+                        await enviarPregunta(from, PREGUNTAS_CARGADOR[2].texto);
                     }
 
                 } else {
@@ -644,7 +717,7 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, voltaje: 'Foto de medidor enviada' };
                 await setEstado(from, 'c3_metros', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 2);
-                await enviarTexto(from,
+                await enviarPregunta(from,
                     "📸 ¡Recibida! Nuestro equipo revisará tu instalación con la foto.\n\n" +
                     PREGUNTAS_CARGADOR[2].texto
                 );
@@ -653,13 +726,19 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, voltaje: 'Foto enviada — pendiente revisión' };
                 await setEstado(from, 'c3_metros', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 2);
-                await enviarTexto(from,
+                await enviarPregunta(from,
                     "📸 ¡Listo, imagen recibida! Nuestro equipo la revisará y te dirá qué tipo de instalación tienes.\n\n" +
                     PREGUNTAS_CARGADOR[2].texto
                 );
 
             } else if (estadoActual === 'p2_recibo') {
                 await manejarFotoRecibo(from, datos, 'image', message.image.id);
+
+            } else if (estadoActual === 'r1_referido') {
+                await enviarPreguntaReferido(from);
+
+            } else if (estadoActual === 'r2_codigo') {
+                await enviarPregunta(from, TEXTO_PEDIR_CODIGO);
 
 
             } else if (estadoActual && estadoActual.startsWith('p')) {
@@ -688,6 +767,24 @@ app.post('/webhook', async (req, res) => {
                 return res.sendStatus(200);
             }
 
+            // ── Primer mensaje sobre cargadores (o desde un anuncio de cargadores) → directo al flujo ──
+            if (!estadoActual) {
+                const txt        = textoCliente.toLowerCase();
+                const ref        = message.referral;   // Meta lo incluye si el cliente viene de un anuncio
+                const textoRef   = `${ref?.headline ?? ''} ${ref?.body ?? ''}`.toLowerCase();
+                const hablaPanel = /panel|solar/.test(txt) || /panel|solar/.test(textoRef);
+                const hablaCarga = /cargador|cargar|carga|auto el[eé]ctrico|\bev\b/.test(txt) ||
+                                   /cargador|auto el[eé]ctrico|\bev\b/.test(textoRef);
+
+                if (hablaCarga && !hablaPanel) {
+                    await enviarTexto(from,
+                        "¡Hola! Soy el asistente de *Plug&Go* ⚡ Te ayudo a cotizar la instalación de tu cargador."
+                    );
+                    await iniciarFlujo(from, 'cargador', { origen: ref ? 'anuncio' : 'directo' });
+                    return res.sendStatus(200);
+                }
+            }
+
             if (!estadoActual && textoCliente.length < 2) {
                 await enviarTexto(from,
                     "No entendí ese mensaje 😅\n\n" +
@@ -696,7 +793,34 @@ app.post('/webhook', async (req, res) => {
                 return res.sendStatus(200);
             }
 
-            if (estadoActual === 'c2_voltaje') {
+            if (estadoActual === 'r1_referido') {
+                const txt = normalizarTexto(textoCliente);
+                if (RE_SI.test(txt)) {
+                    await setEstado(from, 'r2_codigo', { datos: { ...datos, referido: 'Sí' }, flujo: entrada.flujo });
+                    await enviarPregunta(from, TEXTO_PEDIR_CODIGO);
+                } else if (RE_NO.test(txt)) {
+                    await comenzarCuestionario(from, entrada.flujo, { ...datos, referido: 'No' });
+                } else {
+                    await enviarTexto(from, "Responde *sí* o *no* con los botones 👇");
+                    await enviarPreguntaReferido(from);
+                }
+
+            } else if (estadoActual === 'r2_codigo') {
+                const txt = normalizarTexto(textoCliente);
+                if (RE_SIN_CODIGO.test(txt)) {
+                    await enviarTexto(from, "Sin problema 👍 Si después lo encuentras, mándaselo al asesor por este chat.");
+                    await comenzarCuestionario(from, entrada.flujo, { ...datos, referido: 'Sí, sin código' });
+                } else {
+                    const codigo = textoCliente.slice(0, 60);
+                    await enviarTexto(from,
+                        `🎁 ¡Listo! Registramos tu código *${codigo}*.\n\n` +
+                        `Tienes una oferta de *$${DESCUENTO_REFERIDO} de descuento sobre el subtotal* por tu referido. ` +
+                        `Se aplica en tu cotización.`
+                    );
+                    await comenzarCuestionario(from, entrada.flujo, { ...datos, codigoReferido: codigo });
+                }
+
+            } else if (estadoActual === 'c2_voltaje') {
                 const txt = textoCliente.toLowerCase();
                 let voltajeDetectado = textoCliente;
                 if (txt.includes('220') || txt.includes('dos fases') || txt.includes('bifasico') || txt.includes('bifásico')) {
@@ -709,7 +833,7 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, voltaje: voltajeDetectado };
                 await setEstado(from, 'c3_metros', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 2);
-                await enviarTexto(from, PREGUNTAS_CARGADOR[2].texto);
+                await enviarPregunta(from, PREGUNTAS_CARGADOR[2].texto);
 
             } else if (estadoActual === 'c2b_foto_voltaje') {
                 const txt = textoCliente.toLowerCase();
@@ -731,7 +855,7 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, voltaje };
                 await setEstado(from, 'c3_metros', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 2);
-                await enviarTexto(from, PREGUNTAS_CARGADOR[2].texto);
+                await enviarPregunta(from, PREGUNTAS_CARGADOR[2].texto);
 
             } else if (estadoActual === 'c1_marca') {
                 const nuevosDatos = { ...datos, marca: textoCliente };
@@ -743,7 +867,7 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, metros: textoCliente };
                 await setEstado(from, 'c4_ubicacion', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 3);
-                await enviarTexto(from, PREGUNTAS_CARGADOR[3].texto);
+                await enviarPregunta(from, PREGUNTAS_CARGADOR[3].texto);
 
             } else if (estadoActual === 'c4_ubicacion') {
                 const datosFinal = { ...datos, ubicacion: textoCliente };
@@ -759,12 +883,12 @@ app.post('/webhook', async (req, res) => {
                 const nuevosDatos = { ...datos, tipo: textoCliente };
                 await setEstado(from, 'p2_recibo', { datos: nuevosDatos, flujo: 'paneles' });
                 await alertarLeadPaneles(from, nuevosDatos);
-                await enviarTexto(from, PREGUNTAS_PANELES[1].texto);
+                await enviarPregunta(from, PREGUNTAS_PANELES[1].texto);
 
             } else if (estadoActual === 'p2_recibo') {
                 if (RE_NO_TENGO.test(textoCliente)) {
                     await setEstado(from, 'p3_bimestral', { datos, flujo: 'paneles' });
-                    await enviarTexto(from, PREGUNTAS_PANELES[2].texto);
+                    await enviarPregunta(from, PREGUNTAS_PANELES[2].texto);
                 } else {
                     await enviarTexto(from,
                         "Para armar tu plan necesito tu *recibo de luz* 📄 (PDF o foto).\n\n" +
@@ -915,7 +1039,7 @@ async function enviarMenuPrincipal(to) {
                     "¿Qué tal? Soy el asistente de *Plug&Go* ⚡\n\n" +
                     "Cuéntame, ¿en qué proyecto estás pensando?"
             },
-            footer: { text: "Escribe 'menú' en cualquier momento para volver aquí." },
+            footer: { text: "Escribe 'reiniciar' en cualquier momento para volver aquí." },
             action: {
                 buttons: [
                     { type: "reply", reply: { id: "btn_paneles",  title: "☀️ Paneles Solares"  } },
@@ -938,13 +1062,53 @@ async function enviarBotonesVoltaje(to) {
                     "2️⃣ de 4 — *¿Qué tipo de instalación eléctrica tienes disponible?*\n\n" +
                     "Si no estás seguro/a, también puedes mandarnos una *foto de tu medidor o recibo de luz* y lo checamos nosotros 📸"
             },
-            footer: { text: "Escribe 'menú' para volver al inicio si lo necesitas." },
+            footer: { text: "Escribe 'reiniciar' para empezar de nuevo." },
             action: {
                 buttons: [
                     { type: "reply", reply: { id: "btn_220v",           title: "✅ Tengo 220V"        } },
                     { type: "reply", reply: { id: "btn_127v",           title: "🔌 Solo 127V"         } },
                     { type: "reply", reply: { id: "btn_nosabe_voltaje", title: "❓ No estoy seguro/a" } }
                 ]
+            }
+        }
+    });
+}
+
+const TEXTO_PEDIR_CODIGO =
+    "🎟️ ¡Qué bien! Escribe tu *código de referido*.\n\n" +
+    "_(Te lo dio la agencia o la persona que te recomendó. Si no lo tienes a la mano, escribe *no tengo*.)_";
+
+async function enviarPreguntaReferido(to) {
+    await hacerPeticionWA({
+        messaging_product: "whatsapp",
+        ...destinatario(to),
+        type: "interactive",
+        interactive: {
+            type: "button",
+            body: { text: "Antes de empezar: *¿vienes de una agencia o te recomendó alguien?* 🤝" },
+            action: {
+                buttons: [
+                    { type: "reply", reply: { id: "btn_ref_si",    title: "✅ Sí"        } },
+                    { type: "reply", reply: { id: "btn_ref_no",    title: "❌ No"        } },
+                    { type: "reply", reply: { id: "btn_reiniciar", title: "🔄 Reiniciar" } }
+                ]
+            }
+        }
+    });
+}
+
+// Pregunta del cuestionario con botón 🔄 Reiniciar (el cliente puede seguir escribiendo su respuesta)
+async function enviarPregunta(to, texto) {
+    if (texto.length > 1024) return enviarTexto(to, texto); // límite del cuerpo de mensajes interactivos
+    await hacerPeticionWA({
+        messaging_product: "whatsapp",
+        ...destinatario(to),
+        type: "interactive",
+        interactive: {
+            type: "button",
+            body: { text: texto },
+            action: {
+                buttons: [ { type: "reply", reply: { id: "btn_reiniciar", title: "🔄 Reiniciar" } } ]
             }
         }
     });

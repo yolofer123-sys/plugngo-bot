@@ -433,9 +433,29 @@ async function manejarFotoRecibo(from, datos, tipo, mediaId) {
 // ═══════════════════════════════════════════════════════════════
 const COMANDO_LIBERAR = '#liberar';
 const COMANDO_LISTAR  = '#listar';
+const COMANDOS_AYUDA  = ['#help', '#ayuda', '#comandos'];
+
+const TEXTO_AYUDA_ADMIN =
+    "🛠️ *Comandos de administrador*\n\n" +
+    "📋 *#listar*\n" +
+    "Muestra los clientes activos y en qué paso van.\n\n" +
+    "🔓 *#liberar 52XXXXXXXXXX*\n" +
+    "Saca al cliente del modo asesor o de lead hecho para que el bot lo vuelva a atender.\n\n" +
+    "💬 *Responder con texto a un cliente:*\n" +
+    "#52XXXXXXXXXX\n" +
+    "Tu mensaje aquí\n" +
+    "_(el número en la primera línea, el mensaje en las siguientes)_\n\n" +
+    "🖼️ *Mandar imagen o PDF a un cliente:*\n" +
+    "Adjunta el archivo y en el caption pon: #52XXXXXXXXXX texto opcional\n\n" +
+    "❓ *#help* (o *#ayuda*)\n" +
+    "Muestra esta lista.";
 
 // `from` = el admin que mandó el comando; le respondemos a él directamente.
 async function manejarComandoAdmin(texto, from, res) {
+    if (COMANDOS_AYUDA.includes(texto.toLowerCase())) {
+        await enviarTexto(from, TEXTO_AYUDA_ADMIN);
+        return res.sendStatus(200);
+    }
     if (texto.startsWith(COMANDO_LIBERAR)) {
         const num = normalizarNumero(texto.replace(COMANDO_LIBERAR, ''));
         if (num && await obtenerEstado(num)) {
@@ -523,7 +543,7 @@ async function reiniciarCliente(from, estadoPrevio) {
 // ═══════════════════════════════════════════════════════════════
 // WEBHOOK GET
 // ═══════════════════════════════════════════════════════════════
-app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.2 activo (multi-admin, referidos, Neon).'));
+app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.3 activo (multi-admin, referidos, Neon).'));
 
 app.get('/webhook', (req, res) => {
     const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
@@ -907,7 +927,7 @@ app.post('/webhook', async (req, res) => {
                 await setLeadHecho(from, 'cargador', datosFinal);
                 await enviarTexto(from,
                     "📍 ¡Listo, ya tengo todo!\n\n" +
-                    "Un asesor revisará tu información y te enviará la cotización de tu cargador Nivel 2 *en breve* ⚡\n\n" +
+                    "Un asesor revisará tu información y te enviará la cotización de tu cargador para EV *en breve* ⚡\n\n" +
                     "_¡Gracias por confiar en Plug&Go!_"
                 );
                 await alertarActualizacionCargador(from, datosFinal, 4);
@@ -1076,7 +1096,7 @@ async function enviarMenuPrincipal(to) {
             action: {
                 buttons: [
                     { type: "reply", reply: { id: "btn_paneles",  title: "☀️ Paneles Solares"  } },
-                    { type: "reply", reply: { id: "btn_cargador", title: "⚡ Cargador Nivel 2" } }
+                    { type: "reply", reply: { id: "btn_cargador", title: "⚡ Cargador para EV" } }
                 ]
             }
         }

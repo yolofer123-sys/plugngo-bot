@@ -7,9 +7,9 @@
     "start": "node api/index.js"
   },
   "dependencies": {
-    "express": "^4.18.2",
+    "@neondatabase/serverless": "^1.2.2",
     "axios": "^1.6.2",
-    "ioredis": "^5.4.1",
+    "express": "^4.18.2",
     "pdf-parse": "1.1.1",
     "pdfmake": "0.2.23"
   }

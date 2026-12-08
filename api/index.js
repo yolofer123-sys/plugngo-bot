@@ -1,14 +1,43 @@
 const express = require('express');
 const axios   = require('axios');
 const crypto  = require('crypto');
-const Redis   = require('ioredis');
+const { neon } = require('@neondatabase/serverless');
 const { analizarConsumo, generarReporte, resumenCliente } = require('../lib/solar');
 const { leerReciboPDF } = require('../lib/recibo');
 const app     = express();
 
-// Cliente de Redis — usa la variable REDIS_URL que Vercel inyecta
-// automáticamente al conectar la integración "Redis" a tu proyecto.
-const redis = new Redis(process.env.REDIS_URL);
+// Base de datos Neon (Postgres). Vercel inyecta DATABASE_URL al conectar
+// la integración "Neon" al proyecto (también acepta POSTGRES_URL).
+const DB_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+if (!DB_URL) console.warn('⚠️  DATABASE_URL no está configurado — el bot no puede guardar estados');
+const sql = DB_URL ? neon(DB_URL) : null;
+
+// Crea las tablas la primera vez (una sola vez por instancia)
+let tablasListas = null;
+function asegurarTablas() {
+    if (!sql) return Promise.reject(new Error('Sin DATABASE_URL'));
+    if (!tablasListas) {
+        tablasListas = (async () => {
+            await sql`CREATE TABLE IF NOT EXISTS plugngo_estado (
+                id     TEXT PRIMARY KEY,
+                valor  JSONB NOT NULL,
+                expira TIMESTAMPTZ NOT NULL)`;
+            await sql`CREATE TABLE IF NOT EXISTS plugngo_msg (
+                id     TEXT PRIMARY KEY,
+                expira TIMESTAMPTZ NOT NULL)`;
+        })().catch(e => { tablasListas = null; throw e; });
+    }
+    return tablasListas;
+}
+
+// Limpieza ocasional de filas vencidas (≈1 de cada 50 mensajes)
+async function limpiarVencidos() {
+    if (Math.random() > 0.02) return;
+    try {
+        await sql`DELETE FROM plugngo_estado WHERE expira < now()`;
+        await sql`DELETE FROM plugngo_msg    WHERE expira < now()`;
+    } catch (e) { console.error('Error limpiando vencidos:', e.message); }
+}
 
 // Guardamos el body crudo para poder verificar la firma de Meta
 app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -74,8 +103,15 @@ function firmaValida(req) {
 async function yaProcesado(msgId) {
     if (!msgId) return false;
     try {
-        const r = await redis.set(`plugngo:msg:${msgId}`, '1', 'EX', 24 * 60 * 60, 'NX');
-        return r === null;
+        await asegurarTablas();
+        limpiarVencidos();
+        // Si ya existe (y no ha vencido) no se inserta → ya se procesó
+        const r = await sql`
+            INSERT INTO plugngo_msg (id, expira) VALUES (${msgId}, now() + interval '24 hours')
+            ON CONFLICT (id) DO UPDATE SET expira = EXCLUDED.expira
+                WHERE plugngo_msg.expira < now()
+            RETURNING id`;
+        return r.length === 0;
     } catch (e) {
         console.error('Error dedup:', e.message);
         return false;
@@ -83,12 +119,9 @@ async function yaProcesado(msgId) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// PERSISTENCIA DE ESTADOS  (Redis, una llave por usuario con TTL)
-// El TTL de Redis reemplaza los timeouts manuales y evita que dos
-// clientes escribiendo al mismo tiempo se pisen el estado.
+// PERSISTENCIA DE ESTADOS  (Neon/Postgres, una fila por usuario con
+// fecha de vencimiento: al vencer, el cliente vuelve al menú)
 // ═══════════════════════════════════════════════════════════════
-const PREFIJO = 'plugngo:estado:';
-const llave   = id => PREFIJO + id;
 
 const TTL_FLUJO_SEG      = 30 * 60;               // 30 min → vuelve al menú
 const TTL_ASESOR_SEG     = 24 * 60 * 60;          // 24 h   → libera modo asesor
@@ -101,16 +134,25 @@ const ttlDe = estado =>
 
 async function obtenerEstado(id) {
     try {
-        const data = await redis.get(llave(id));
-        return data ? JSON.parse(data) : null;
+        await asegurarTablas();
+        const r = await sql`SELECT valor FROM plugngo_estado WHERE id = ${id} AND expira > now()`;
+        return r[0]?.valor ?? null;
     } catch (e) { console.error('Error cargando estado:', e.message); return null; }
 }
 
 async function guardarEstado(id, obj, { mantenerTTL = false } = {}) {
     try {
+        await asegurarTablas();
         const valor = JSON.stringify({ ...obj, ultimaActividad: Date.now() });
-        if (mantenerTTL) await redis.set(llave(id), valor, 'KEEPTTL');
-        else             await redis.set(llave(id), valor, 'EX', ttlDe(obj.estado));
+        if (mantenerTTL) {
+            await sql`UPDATE plugngo_estado SET valor = ${valor}::jsonb WHERE id = ${id}`;
+        } else {
+            const seg = ttlDe(obj.estado);
+            await sql`
+                INSERT INTO plugngo_estado (id, valor, expira)
+                VALUES (${id}, ${valor}::jsonb, now() + make_interval(secs => ${seg}))
+                ON CONFLICT (id) DO UPDATE SET valor = EXCLUDED.valor, expira = EXCLUDED.expira`;
+        }
     } catch (e) { console.error('Error guardando estado:', e.message); }
 }
 
@@ -121,7 +163,7 @@ async function setLeadHecho(id, flujo, datos, extras = {}) {
     await guardarEstado(id, { estado: 'lead_hecho', flujo, datos, leadHechoAt: Date.now(), ...extras });
 }
 async function resetEstado(id) {
-    try { await redis.del(llave(id)); }
+    try { await asegurarTablas(); await sql`DELETE FROM plugngo_estado WHERE id = ${id}`; }
     catch (e) { console.error('Error borrando estado:', e.message); }
 }
 async function refrescarActividad(id, entrada) {
@@ -130,18 +172,9 @@ async function refrescarActividad(id, entrada) {
 }
 
 async function listarEstados() {
-    const keys = [];
-    let cursor = '0';
-    do {
-        const [siguiente, encontradas] = await redis.scan(cursor, 'MATCH', PREFIJO + '*', 'COUNT', 100);
-        cursor = siguiente;
-        keys.push(...encontradas);
-    } while (cursor !== '0');
-    if (keys.length === 0) return [];
-    const valores = await redis.mget(keys);
-    return keys
-        .map((k, i) => [k.slice(PREFIJO.length), valores[i] ? JSON.parse(valores[i]) : null])
-        .filter(([, v]) => v);
+    await asegurarTablas();
+    const r = await sql`SELECT id, valor FROM plugngo_estado WHERE expira > now() ORDER BY id`;
+    return r.map(f => [f.id, f.valor]);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -405,7 +438,7 @@ const COMANDO_LISTAR  = '#listar';
 async function manejarComandoAdmin(texto, from, res) {
     if (texto.startsWith(COMANDO_LIBERAR)) {
         const num = normalizarNumero(texto.replace(COMANDO_LIBERAR, ''));
-        if (num && await redis.exists(llave(num))) {
+        if (num && await obtenerEstado(num)) {
             await resetEstado(num);
             await enviarTexto(from, `✅ Estado liberado para ${mostrar(num)}. El bot lo atenderá de nuevo.`);
         } else {
@@ -490,7 +523,7 @@ async function reiniciarCliente(from, estadoPrevio) {
 // ═══════════════════════════════════════════════════════════════
 // WEBHOOK GET
 // ═══════════════════════════════════════════════════════════════
-app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.1 activo (multi-admin, referidos).'));
+app.get('/', (req, res) => res.send('🔌 Plug n Go Bot v5.2 activo (multi-admin, referidos, Neon).'));
 
 app.get('/webhook', (req, res) => {
     const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;

@@ -4,6 +4,7 @@ const crypto  = require('crypto');
 const { neon } = require('@neondatabase/serverless');
 const { analizarConsumo, generarReporte, resumenCliente } = require('../lib/solar');
 const { leerReciboPDF } = require('../lib/recibo');
+const { generarCotizacionEVPDF, calcularCotizacionEV, generarFolio } = require('../lib/cotizacion');
 const app     = express();
 
 // Base de datos Neon (Postgres). Vercel inyecta DATABASE_URL al conectar
@@ -207,7 +208,8 @@ const PREGUNTAS_CARGADOR = [
         campo:  'metros',
         texto:
             "3️⃣ de 4 — *¿A cuántos metros aproximados está el tablero eléctrico del punto donde quieres instalar el cargador?*\n\n" +
-            "_(Una estimación está bien, ej: \"unos 8 metros\" o \"enseguida del tablero electrico\".)_"
+            "_(Una estimación está bien, ej: \"unos 8 metros\" o \"enseguida del tablero electrico\".)_\n\n" +
+            "Si es un caso especial (el tablero está muy lejos, en otro edificio, la instalación va subterránea, etc.), escribe *especial* y un asesor te cotiza directamente."
     },
     {
         estado: 'c4_ubicacion',
@@ -307,7 +309,7 @@ const enviarATodosAdmins = texto => difundir(ADMIN_LIST, texto, 'ADMIN');
 // ALERTAS_PROGRESIVAS=true para recibir una por paso)
 // ═══════════════════════════════════════════════════════════════
 
-async function alertarActualizacionCargador(from, datos, paso) {
+async function alertarActualizacionCargador(from, datos, paso, nota = null) {
     if (!ALERTAS_CADA_PASO && paso !== 4) return;
 
     const emojis = ['', '🚗', '🔌', '📏', '📍'];
@@ -324,10 +326,67 @@ async function alertarActualizacionCargador(from, datos, paso) {
     if (datos.ubicacion) msg += `  📍 Ubicación: ${datos.ubicacion}\n`;
     msg += lineaReferido(datos);
     if (paso === 4) {
+        if (nota) msg += `\n${nota}\n`;
         msg += `\n✅ *LEAD COMPLETO* — Entra a Meta Business Suite.\n`;
         msg += `_Al terminar: *#liberar ${from}*_`;
     }
     await enviarATodos(msg);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// COTIZACIÓN EV EN PDF → se sube a WhatsApp y se manda como documento
+// ═══════════════════════════════════════════════════════════════
+async function subirMediaWA(buffer, mime, nombre) {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mime);
+    form.append('file', new Blob([buffer], { type: mime }), nombre);
+    const { data } = await axios.post(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${PHONE_NUMBER_ID}/media`,
+        form,
+        { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } }
+    );
+    return data.id;
+}
+
+// 5216391234567 → "639 123 4567" (si no es número mexicano, se deja como viene)
+function telefonoLegible(id) {
+    const m = String(id).match(/^52(?:1)?(\d{3})(\d{3})(\d{4})$/);
+    return m ? `${m[1]} ${m[2]} ${m[3]}` : mostrar(id);
+}
+
+// Regresa { total, folio } si se envió, o null si algo falló (el lead pasa a manual)
+async function enviarCotizacionEV(from, datos) {
+    try {
+        const folio = generarFolio(from, new Date(), 'EV');
+        const { pdf, total } = await generarCotizacionEVPDF({
+            folio,
+            fecha: new Date(),
+            cliente: { telefono: telefonoLegible(from) },   // sin nombre → "A quien corresponda"
+            datos,
+            descuento: datos.codigoReferido ? DESCUENTO_REFERIDO : 0
+        });
+        const mediaId = await subirMediaWA(pdf, 'application/pdf', `Cotizacion_${folio}.pdf`);
+        const documento = { id: mediaId, filename: `Cotización Plug&Go ${folio}.pdf` };
+
+        await enviarTexto(from,
+            "📍 ¡Listo, ya tengo todo!\n\n" +
+            "Aquí está tu cotización para la instalación de tu cargador ⚡ " +
+            "Un asesor se pondrá en contacto contigo para agendar la visita técnica."
+        );
+        await hacerPeticionWA({
+            messaging_product: 'whatsapp', ...destinatario(from), type: 'document',
+            document: { ...documento, caption: '📄 Cotización Plug&Go. Cualquier duda, escríbenos por aquí.' }
+        });
+        // Copia a los números personales
+        await Promise.allSettled(PERSONAL_LIST.map(num => hacerPeticionWA({
+            messaging_product: 'whatsapp', ...destinatario(num), type: 'document', document: documento
+        })));
+        return { total, folio };
+    } catch (e) {
+        console.error(`[COTIZACIÓN EV] No se pudo generar/enviar a ${mostrar(from)}:`, e.message);
+        return null;
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -917,7 +976,10 @@ app.post('/webhook', async (req, res) => {
                 await enviarBotonesVoltaje(from);
 
             } else if (estadoActual === 'c3_metros') {
-                const nuevosDatos = { ...datos, metros: textoCliente };
+                const especial = /especial/i.test(textoCliente);
+                const nuevosDatos = especial
+                    ? { ...datos, metros: 'Caso especial', casoEspecial: true }
+                    : { ...datos, metros: textoCliente };
                 await setEstado(from, 'c4_ubicacion', { datos: nuevosDatos, flujo: 'cargador' });
                 await alertarActualizacionCargador(from, nuevosDatos, 3);
                 await enviarPregunta(from, PREGUNTAS_CARGADOR[3].texto);
@@ -925,12 +987,20 @@ app.post('/webhook', async (req, res) => {
             } else if (estadoActual === 'c4_ubicacion') {
                 const datosFinal = { ...datos, ubicacion: textoCliente };
                 await setLeadHecho(from, 'cargador', datosFinal);
-                await enviarTexto(from,
-                    "📍 ¡Listo, ya tengo todo!\n\n" +
-                    "Un asesor revisará tu información y te enviará la cotización de tu cargador para EV *en breve* ⚡\n\n" +
-                    "_¡Gracias por confiar en Plug&Go!_"
-                );
-                await alertarActualizacionCargador(from, datosFinal, 4);
+                const cot = calcularCotizacionEV(datosFinal);
+                const enviada = cot.automatica ? await enviarCotizacionEV(from, datosFinal) : null;
+                if (enviada) {
+                    await alertarActualizacionCargador(from, datosFinal, 4,
+                        `📄 Cotización enviada al cliente: *$${enviada.total.toLocaleString('es-MX')}* (folio ${enviada.folio})`);
+                } else {
+                    await enviarTexto(from,
+                        "📍 ¡Listo, ya tengo todo!\n\n" +
+                        "Un asesor revisará tu información y te enviará la cotización de tu cargador para EV *en breve* ⚡\n\n" +
+                        "_¡Gracias por confiar en Plug&Go!_"
+                    );
+                    await alertarActualizacionCargador(from, datosFinal, 4,
+                        `🔍 *COTIZAR A MANO*: ${cot.motivoManual ?? 'no se pudo generar el PDF'}`);
+                }
 
             } else if (estadoActual === 'p1_tipo') {
                 const nuevosDatos = { ...datos, tipo: textoCliente };
